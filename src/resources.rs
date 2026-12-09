@@ -3,6 +3,7 @@ use mcp_toolkit_core::{
         OpenAiMcpServerTool, OpenAiMcpToolSearchConfig, OpenAiReadOnlyApprovalOverride,
     },
     rmcp_models,
+    tool_inventory::{ToolInventory, ToolInventoryPolicy, ToolOperation},
 };
 use rmcp::model::{ReadResourceResult, Resource, ResourceContents};
 use serde_json::{Value, json};
@@ -42,11 +43,22 @@ pub fn list_resources(
     session: Option<&SessionStats>,
     resume_mode: Option<&str>,
 ) -> Vec<Resource> {
+    with_canonical_resource_policy(adapter, |approval| {
+        list_resources_with_policy(adapter, session, resume_mode, approval)
+    })
+}
+
+pub(crate) fn list_resources_with_policy(
+    adapter: &AdapterStatusView,
+    session: Option<&SessionStats>,
+    resume_mode: Option<&str>,
+    approval: Option<(&ToolInventory, &ToolInventoryPolicy)>,
+) -> Vec<Resource> {
     let about_text = build_about_text();
     let help_text = build_help_text();
     let adapter_status = build_adapter_status(adapter, session, resume_mode);
     let api_parity_status = build_api_parity_status();
-    let openai_tool_search = build_openai_tool_search_config();
+    let openai_tool_search = build_openai_tool_search_config(approval);
 
     vec![
         resource_for_text(
@@ -98,6 +110,18 @@ pub fn read_resource(
     session: Option<&SessionStats>,
     resume_mode: Option<&str>,
 ) -> Result<ReadResourceResult, rmcp::ErrorData> {
+    with_canonical_resource_policy(adapter, |approval| {
+        read_resource_with_policy(adapter, uri, session, resume_mode, approval)
+    })
+}
+
+pub(crate) fn read_resource_with_policy(
+    adapter: &AdapterStatusView,
+    uri: &str,
+    session: Option<&SessionStats>,
+    resume_mode: Option<&str>,
+    approval: Option<(&ToolInventory, &ToolInventoryPolicy)>,
+) -> Result<ReadResourceResult, rmcp::ErrorData> {
     let text = match uri {
         ABOUT_URI => (MIME_MARKDOWN, build_about_text()),
         HELP_URI => (MIME_MARKDOWN, build_help_text()),
@@ -106,7 +130,7 @@ pub fn read_resource(
             build_adapter_status(adapter, session, resume_mode),
         ),
         API_PARITY_URI => (MIME_JSON, build_api_parity_status()),
-        OPENAI_TOOL_SEARCH_URI => (MIME_JSON, build_openai_tool_search_config()),
+        OPENAI_TOOL_SEARCH_URI => (MIME_JSON, build_openai_tool_search_config(approval)),
         _ => {
             return Err(rmcp::ErrorData::resource_not_found(
                 "resource not found",
@@ -225,8 +249,63 @@ fn build_help_text() -> String {
     .join("\n")
 }
 
-fn build_openai_tool_search_config() -> String {
-    let read_only_auto_approval_tools = [
+fn with_canonical_resource_policy<T>(
+    adapter: &AdapterStatusView,
+    project: impl FnOnce(Option<(&ToolInventory, &ToolInventoryPolicy)>) -> T,
+) -> T {
+    let Ok(inventory) = crate::tool_surface::build_tool_inventory() else {
+        return project(None);
+    };
+    let policy =
+        crate::tool_surface::inventory_policy(adapter.read_only_mode, adapter.api_parity_enabled);
+    project(Some((&inventory, &policy)))
+}
+
+fn cap_client_opt_ins<'a>(
+    inventory: &ToolInventory,
+    policy: &ToolInventoryPolicy,
+    ceiling: &[&'a str],
+) -> Vec<&'a str> {
+    // This Cloudflare version pins the prior Toolkit API. Match the newer
+    // conservative selector without a broad authentication/transport uplift.
+    if ceiling.len() > 128
+        || ceiling.iter().any(|name| {
+            name.is_empty()
+                || name.len() > 256
+                || *name != name.trim()
+                || name.chars().any(char::is_control)
+        })
+        || ceiling
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != ceiling.len()
+    {
+        return Vec::new();
+    }
+    ceiling
+        .iter()
+        .copied()
+        .filter(|name| {
+            inventory.capability(name).is_some_and(|cap| {
+                cap.name() == *name
+                    && cap.read_only()
+                    && cap
+                        .risk_posture()
+                        .is_none_or(|posture| posture.is_read_only())
+                    && inventory.is_allowed(name, ToolOperation::List, policy)
+                    && inventory.is_allowed(name, ToolOperation::Call, policy)
+            })
+        })
+        .collect()
+}
+
+fn build_openai_tool_search_config(
+    approval: Option<(&ToolInventory, &ToolInventoryPolicy)>,
+) -> String {
+    // Separate client opt-in ceiling. Being marked read-only in the inventory
+    // alone does not opt a new tool into an optional approval template.
+    let client_opt_in_ceiling = [
         "health",
         "cloudflare_auth_status",
         "cloudflare_auth_probe",
@@ -316,10 +395,11 @@ fn build_openai_tool_search_config() -> String {
         "Use waf_ruleset_plan_change before waf_ruleset_apply_change for WAF mutations; the apply tool requires the plan token and performs readback.",
         "Keep approval enabled for mutating tools unless another workflow-level review gate applies.",
     ]);
-    if let Some(approval_override) =
-        OpenAiReadOnlyApprovalOverride::new(read_only_auto_approval_tools)
-    {
-        config = config.with_optional_trusted_read_only_approval_override(approval_override);
+    if let Some((inventory, policy)) = approval {
+        let selected = cap_client_opt_ins(inventory, policy, &client_opt_in_ceiling);
+        if let Some(approval_override) = OpenAiReadOnlyApprovalOverride::new(selected) {
+            config = config.with_optional_trusted_read_only_approval_override(approval_override);
+        }
     }
 
     let mut payload = config.to_documentation_value();
@@ -503,7 +583,10 @@ mod tests {
 
     #[test]
     fn openai_tool_search_config_uses_deferred_loading_and_safe_approval_default() {
-        let payload = build_openai_tool_search_config();
+        let inventory = crate::tool_surface::build_tool_inventory().unwrap();
+        let off = crate::tool_surface::inventory_policy(true, false);
+        let on = crate::tool_surface::inventory_policy(true, true);
+        let payload = build_openai_tool_search_config(Some((&inventory, &on)));
         let parsed: Value = serde_json::from_str(&payload).expect("json");
 
         assert_eq!(parsed["model"], Value::String("gpt-5.5".to_string()));
@@ -534,5 +617,64 @@ mod tests {
         assert!(!approved.iter().any(|tool| tool == "api_mutate"));
         assert!(!approved.iter().any(|tool| tool == "cache_purge"));
         assert!(!approved.iter().any(|tool| tool == "cache_zone_setting"));
+        assert!(
+            !approved
+                .iter()
+                .any(|tool| tool == "waf_ruleset_apply_change")
+        );
+        assert!(!approved.iter().any(|tool| tool == "cloudflare_auth_login"));
+        let off_config: Value =
+            serde_json::from_str(&build_openai_tool_search_config(Some((&inventory, &off))))
+                .unwrap();
+        let opt_ins =
+            off_config["optional_trusted_read_only_approval_override"]["require_approval"]["never"]
+                ["tool_names"]
+                .as_array()
+                .unwrap();
+        assert!(opt_ins.iter().any(|tool| tool == "find_tools"));
+        assert!(!opt_ins.iter().any(|tool| tool == "api_prepare_call"));
+        assert!(opt_ins.iter().all(|tool| approved.contains(tool)));
+        let absent: Value = serde_json::from_str(&build_openai_tool_search_config(None)).unwrap();
+        assert!(
+            absent
+                .get("optional_trusted_read_only_approval_override")
+                .is_none()
+        );
+        for (policy, names) in [(&on, approved), (&off, opt_ins)] {
+            let names: Vec<_> = names.iter().map(|name| name.as_str().unwrap()).collect();
+            for op in [super::ToolOperation::List, super::ToolOperation::Call] {
+                assert!(
+                    names
+                        .iter()
+                        .all(|name| inventory.is_allowed(name, op, policy))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn approval_ceiling_does_not_expand_or_offer_partial_exposure() {
+        use mcp_toolkit_core::tool_inventory::{ToolCapability, ToolExposure};
+        let inventory = super::ToolInventory::from_capabilities([
+            ToolCapability::new("read").with_read_only(true),
+            ToolCapability::new("unopted").with_read_only(true),
+            ToolCapability::new("write"),
+            ToolCapability::new("list_only")
+                .with_read_only(true)
+                .with_exposure(ToolExposure::ListOnly),
+            ToolCapability::new("call_only")
+                .with_read_only(true)
+                .with_exposure(ToolExposure::CallOnly),
+        ])
+        .unwrap();
+        let ceiling = ["read", "write", "list_only", "call_only", "missing"];
+        let max = super::ToolInventoryPolicy::permissive();
+        assert_eq!(
+            super::cap_client_opt_ins(&inventory, &max, &ceiling),
+            ["read"]
+        );
+        assert!(super::cap_client_opt_ins(&inventory, &max, &["read", "read"]).is_empty());
+        assert!(super::cap_client_opt_ins(&inventory, &max, &[" read"]).is_empty());
+        assert!(super::cap_client_opt_ins(&inventory, &max, &[]).is_empty());
     }
 }

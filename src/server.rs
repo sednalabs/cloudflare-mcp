@@ -34,7 +34,6 @@ use crate::config::{ApiTokenSource, ElicitationConfig, ResumeMode};
 use crate::mutation::MutationApprovalAudit;
 use crate::portal::PortalAgentClient;
 use crate::resources::{self, AdapterStatusView};
-use crate::tool_surface::API_PARITY_FEATURE_FLAG;
 use crate::tunnel::ConnectorRuntimeSnapshot;
 use crate::upstream_oauth::CloudflareOAuthManager;
 use crate::verification::VerificationStatus;
@@ -135,13 +134,8 @@ impl CloudflareMcp {
         let tool_router = Self::tool_router_cloudflare();
         let tool_inventory = build_tool_inventory()
             .expect("cloudflare-mcp tool inventory registration must remain valid");
-        let tool_inventory_policy = if api_parity_enabled {
-            ToolInventoryPolicy::strict()
-                .with_read_only_only(read_only_mode)
-                .with_feature_flags([API_PARITY_FEATURE_FLAG])
-        } else {
-            ToolInventoryPolicy::strict().with_read_only_only(read_only_mode)
-        };
+        let tool_inventory_policy =
+            crate::tool_surface::inventory_policy(read_only_mode, api_parity_enabled);
         let has_portal_agent_token = portal_agent.has_agent_token();
         let has_portal_access_service_token = portal_agent.has_access_service_token();
         Self {
@@ -944,8 +938,12 @@ impl ServerHandler for CloudflareMcp {
         let adapter = self.adapter_status_view();
         async move {
             let stats = session_manager.stats().await;
-            let resources =
-                resources::list_resources(&adapter, Some(&stats), Some(self.resume_mode_label()));
+            let resources = resources::list_resources_with_policy(
+                &adapter,
+                Some(&stats),
+                Some(self.resume_mode_label()),
+                Some((&self.tool_inventory, &self.tool_inventory_policy)),
+            );
             Ok(ListResourcesResult {
                 resources,
                 next_cursor: None,
@@ -963,11 +961,12 @@ impl ServerHandler for CloudflareMcp {
         let adapter = self.adapter_status_view();
         async move {
             let stats = session_manager.stats().await;
-            resources::read_resource(
+            resources::read_resource_with_policy(
                 &adapter,
                 &request.uri,
                 Some(&stats),
                 Some(self.resume_mode_label()),
+                Some((&self.tool_inventory, &self.tool_inventory_policy)),
             )
         }
     }
