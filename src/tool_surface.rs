@@ -1,10 +1,19 @@
 use mcp_toolkit_core::tool_inventory::{
-    ToolCapability, ToolDiscoveryMetadata, ToolInventory, ToolInventoryError,
+    ToolCapability, ToolDiscoveryMetadata, ToolInventory, ToolInventoryError, ToolInventoryPolicy,
 };
 
 use crate::cache::discovery_entry;
 
 pub(crate) const API_PARITY_FEATURE_FLAG: &str = "api_parity";
+
+pub(crate) fn inventory_policy(read_only: bool, api_parity: bool) -> ToolInventoryPolicy {
+    let policy = ToolInventoryPolicy::strict().with_read_only_only(read_only);
+    if api_parity {
+        policy.with_feature_flags([API_PARITY_FEATURE_FLAG])
+    } else {
+        policy
+    }
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ToolSurfaceValidation {
