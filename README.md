@@ -74,6 +74,19 @@ not only in documentation:
 
 See [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) for the longer version.
 
+## Caller and provider credentials
+
+The [server entry point](src/main.rs) supports stdio and Streamable HTTP.
+Keep authentication of the MCP caller separate from the Cloudflare API
+credential used for an account or zone. For a non-loopback listener,
+review the resource URL, audience and host rules before enabling access.
+A reachable discovery document alone proves nothing about tool access.
+
+With a mock provider, verify an allowed read, an incorrect audience and a
+request outside the intended resource scope. Check that denied writes
+produce no provider calls. If access expands, restore the previous listener
+and policy configuration before accepting requests.
+
 ## Quick start
 
 ### Build
