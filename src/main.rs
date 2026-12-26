@@ -18,6 +18,7 @@ use mcp_toolkit_auth::surface::{AuthSurfaceConfig, AuthSurfaceLayer, IssuerEntry
 use mcp_toolkit_auth::{AuthConfig, Authenticator, discover_oidc_metadata};
 use mcp_toolkit_core::notifications::ToolListTracker;
 use mcp_toolkit_http::host::validate_host_header;
+use mcp_toolkit_http::oauth::fallback_oauth_endpoints;
 use mcp_toolkit_http::session::{
     BoundedSessionManager, RecordingSessionManager, SessionLifecycleConfig,
     SessionLifecycleMode as ToolkitSessionLifecycleMode,
@@ -285,20 +286,6 @@ fn public_base_url_from_resource_url(resource_url: &str) -> Result<Option<String
         value.pop();
     }
     Ok(Some(value))
-}
-
-fn fallback_oauth_endpoints(issuer: &str) -> (String, String) {
-    let trimmed = issuer.trim_end_matches('/');
-    if trimmed.contains("/realms/") {
-        return (
-            format!("{trimmed}/protocol/openid-connect/auth"),
-            format!("{trimmed}/protocol/openid-connect/token"),
-        );
-    }
-    (
-        format!("{trimmed}/oauth/authorize"),
-        format!("{trimmed}/oauth/token"),
-    )
 }
 
 fn url_uses_insecure_http(value: &str) -> bool {
@@ -1313,7 +1300,7 @@ mod tests {
         test_router_with_auth(false).await
     }
 
-    async fn spawn_oidc_discovery_server() -> String {
+    async fn spawn_oidc_discovery_server(mismatched_issuer: bool) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind oidc discovery server");
@@ -1327,9 +1314,9 @@ mod tests {
                 let issuer = issuer_for_handler.clone();
                 async move {
                     Json(json!({
-                        "issuer": issuer,
-                        "authorization_endpoint": format!("{issuer}/oauth/authorize"),
-                        "token_endpoint": format!("{issuer}/oauth/token"),
+                        "issuer": if mismatched_issuer { format!("{issuer}/other") } else { issuer.clone() },
+                        "authorization_endpoint": format!("{issuer}/discovered/authorize"),
+                        "token_endpoint": format!("{issuer}/discovered/token"),
                         "jwks_uri": format!("{issuer}/jwks"),
                         "introspection_endpoint": format!("{issuer}/oauth/introspect")
                     }))
@@ -1347,11 +1334,123 @@ mod tests {
     }
 
     #[test]
-    fn fallback_uses_generic_oauth_paths_for_non_realm_issuers() {
-        let issuer = "https://issuer.example.com";
-        let (authz, token) = fallback_oauth_endpoints(issuer);
-        assert_eq!(authz, "https://issuer.example.com/oauth/authorize");
-        assert_eq!(token, "https://issuer.example.com/oauth/token");
+    fn fallback_preserves_generic_and_realm_issuer_paths() {
+        let cases = [
+            (
+                "https://issuer.example.com",
+                "https://issuer.example.com/oauth/authorize",
+                "https://issuer.example.com/oauth/token",
+            ),
+            (
+                "https://issuer.example.com/",
+                "https://issuer.example.com/oauth/authorize",
+                "https://issuer.example.com/oauth/token",
+            ),
+            (
+                "https://issuer.example.com/tenant/",
+                "https://issuer.example.com/tenant/oauth/authorize",
+                "https://issuer.example.com/tenant/oauth/token",
+            ),
+            (
+                "https://issuer.example.com/realms/test",
+                "https://issuer.example.com/realms/test/protocol/openid-connect/auth",
+                "https://issuer.example.com/realms/test/protocol/openid-connect/token",
+            ),
+            (
+                "https://issuer.example.com/base/realms/test/",
+                "https://issuer.example.com/base/realms/test/protocol/openid-connect/auth",
+                "https://issuer.example.com/base/realms/test/protocol/openid-connect/token",
+            ),
+        ];
+        for (issuer, expected_auth, expected_token) in cases {
+            let (auth, token) = fallback_oauth_endpoints(issuer);
+            assert_eq!(auth, expected_auth, "issuer {issuer}");
+            assert_eq!(token, expected_token, "issuer {issuer}");
+        }
+
+        // Exercise the same loopback fallback with typed synthetic transport values.
+        let origin = format!(
+            "{}://{}",
+            axum::http::uri::Scheme::HTTP,
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9000))
+        );
+        let (auth, token) = fallback_oauth_endpoints(&format!("{origin}/"));
+        assert_eq!(auth, format!("{origin}/oauth/authorize"));
+        assert_eq!(token, format!("{origin}/oauth/token"));
+    }
+
+    #[tokio::test]
+    async fn auth_surface_uses_only_trusted_discovery_or_configured_fallback() {
+        for mismatched_issuer in [false, true] {
+            let issuer = spawn_oidc_discovery_server(mismatched_issuer).await;
+            let mut cfg = test_config();
+            cfg.auth_issuer = Some(issuer.clone());
+            let auth = Arc::new(Authenticator::new(cfg.auth_config.clone()).expect("fixture auth"));
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9520));
+            let layer = build_auth_surface_layer(&cfg, &addr, auth)
+                .await
+                .expect("auth surface");
+            let router = Router::new()
+                .route("/mcp", get(|| async { StatusCode::OK }))
+                .layer(layer);
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .uri("/.well-known/oauth-authorization-server/mcp")
+                        .header("host", std::net::Ipv4Addr::LOCALHOST.to_string())
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("discovery response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("metadata body");
+            let metadata: serde_json::Value = serde_json::from_slice(&body).expect("metadata");
+            assert_eq!(metadata["issuer"], json!(&issuer));
+            if mismatched_issuer {
+                assert_eq!(
+                    metadata["authorization_endpoint"],
+                    json!(format!("{issuer}/oauth/authorize"))
+                );
+                assert_eq!(
+                    metadata["token_endpoint"],
+                    json!(format!("{issuer}/oauth/token"))
+                );
+                assert!(metadata["jwks_uri"].is_null());
+                assert!(metadata["introspection_endpoint"].is_null());
+            } else {
+                assert_eq!(
+                    metadata["authorization_endpoint"],
+                    json!(format!("{issuer}/discovered/authorize"))
+                );
+                assert_eq!(
+                    metadata["token_endpoint"],
+                    json!(format!("{issuer}/discovered/token"))
+                );
+                assert_eq!(metadata["jwks_uri"], json!(format!("{issuer}/jwks")));
+                assert_eq!(
+                    metadata["introspection_endpoint"],
+                    json!(format!("{issuer}/oauth/introspect"))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_server_mode_rejects_mismatched_discovery_without_fallback() {
+        let issuer = spawn_oidc_discovery_server(true).await;
+        let mut cfg = test_config();
+        cfg.auth_mode = Some(AuthMode::Jwks);
+        cfg.auth_resource_server_mode = true;
+        cfg.auth_issuer = Some(issuer);
+        cfg.auth_config.mode = AuthMode::Jwks;
+        let result = runtime_auth_config(&cfg).await;
+        assert!(
+            result.is_err(),
+            "runtime auth must not fall back on mismatched issuer"
+        );
     }
 
     #[tokio::test]
@@ -1584,7 +1683,7 @@ mod tests {
 
     #[tokio::test]
     async fn resource_server_mode_hydrates_runtime_auth_from_oidc_discovery() {
-        let issuer = spawn_oidc_discovery_server().await;
+        let issuer = spawn_oidc_discovery_server(false).await;
         let mut cfg = test_config();
         cfg.auth_mode = Some(AuthMode::Jwks);
         cfg.auth_resource_server_mode = true;
