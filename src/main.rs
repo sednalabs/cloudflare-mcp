@@ -1424,10 +1424,7 @@ mod tests {
                     metadata["token_endpoint"],
                     json!(format!("{issuer}/discovered/token"))
                 );
-                assert_eq!(
-                    metadata["jwks_uri"],
-                    json!(format!("{issuer}/jwks"))
-                );
+                assert_eq!(metadata["jwks_uri"], json!(format!("{issuer}/jwks")));
                 assert_eq!(
                     metadata["introspection_endpoint"],
                     json!(format!("{issuer}/oauth/introspect"))
