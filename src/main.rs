@@ -717,21 +717,24 @@ Options:
 }
 
 fn build_router(state: AppState, auth_layer: Option<AuthSurfaceLayer>) -> Router {
+    let host_state = state.clone();
     let base = Router::new()
         .route("/health", get(health))
         .route("/attest", get(attest))
         .route("/oauth/cloudflare/callback", get(cloudflare_oauth_callback))
         .route("/mcp", any(handle_mcp))
         .route("/mcp/", any(handle_mcp))
-        .layer(middleware::from_fn_with_state(state.clone(), host_guard))
         .layer(middleware::from_fn(trim_trailing_slash))
         .with_state(state);
 
-    if let Some(layer) = auth_layer {
+    let router = if let Some(layer) = auth_layer {
         base.layer(layer)
     } else {
         base
-    }
+    };
+    // The auth surface can return discovery responses without invoking the
+    // inner router. Validate transport admission before every such response.
+    router.layer(middleware::from_fn_with_state(host_state, host_guard))
 }
 
 #[tokio::main]
@@ -1469,6 +1472,23 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(discovery.status(), StatusCode::OK);
+
+        let invalid_host_discovery = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/.well-known/oauth-protected-resource/mcp")
+                    .header("host", "outside.fixture.example")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(invalid_host_discovery.status(), StatusCode::FORBIDDEN);
+        let denied_body = to_bytes(invalid_host_discovery.into_body(), 1024)
+            .await
+            .expect("bounded denial body");
+        assert!(!String::from_utf8_lossy(&denied_body).contains("authorization_servers"));
 
         let unauthenticated = router
             .clone()
