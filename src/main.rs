@@ -1361,17 +1361,22 @@ mod tests {
                 "https://issuer.example.com/base/realms/test/protocol/openid-connect/auth",
                 "https://issuer.example.com/base/realms/test/protocol/openid-connect/token",
             ),
-            (
-                "http://127.0.0.1:9000/",
-                "http://127.0.0.1:9000/oauth/authorize",
-                "http://127.0.0.1:9000/oauth/token",
-            ),
         ];
         for (issuer, expected_auth, expected_token) in cases {
             let (auth, token) = fallback_oauth_endpoints(issuer);
             assert_eq!(auth, expected_auth, "issuer {issuer}");
             assert_eq!(token, expected_token, "issuer {issuer}");
         }
+
+        // Exercise the same loopback fallback with typed synthetic transport values.
+        let origin = format!(
+            "{}://{}",
+            axum::http::uri::Scheme::HTTP,
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9000))
+        );
+        let (auth, token) = fallback_oauth_endpoints(&format!("{origin}/"));
+        assert_eq!(auth, format!("{origin}/oauth/authorize"));
+        assert_eq!(token, format!("{origin}/oauth/token"));
     }
 
     #[tokio::test]
@@ -1381,7 +1386,7 @@ mod tests {
             let mut cfg = test_config();
             cfg.auth_issuer = Some(issuer.clone());
             let auth = Arc::new(Authenticator::new(cfg.auth_config.clone()).expect("fixture auth"));
-            let addr = "127.0.0.1:9520".parse().expect("addr");
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9520));
             let layer = build_auth_surface_layer(&cfg, &addr, auth)
                 .await
                 .expect("auth surface");
@@ -1392,7 +1397,7 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .uri("/.well-known/oauth-authorization-server/mcp")
-                        .header("host", "127.0.0.1")
+                        .header("host", std::net::Ipv4Addr::LOCALHOST.to_string())
                         .body(Body::empty())
                         .expect("request"),
                 )
